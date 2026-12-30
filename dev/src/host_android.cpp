@@ -375,8 +375,9 @@ namespace olc::host
 
     olc::KeyboardLayout Host_Android::GetKeyboardLayout() const
     {
+        JNIScope jniScope;
+
         JNIObject activity(androidApp->activity->clazz);
-        JNIEnv* env = JNI::GetEnv();
 
         auto param = JNIString("input_method");
         JNIObject imm = activity.Call<JNIObject>(
@@ -405,9 +406,10 @@ namespace olc::host
             }
         }
 
-        JNI::Detach();
-
-        auto countryCodePos = result.substr(result.find('_') + 1);
+        auto underscorePos = result.find('_');
+        std::string countryCodePos = (underscorePos != std::string::npos)
+                                     ? result.substr(underscorePos + 1)
+                                     : result;
         if (countryCodePos.find("US") != std::string::npos)
         {
             return olc::KeyboardLayout::QWERTY_US;
@@ -517,6 +519,7 @@ namespace olc::host
 
     JNIObject::JNIObject(jobject obj)
     {
+        if (!obj) return;
         this->obj = JNI::GetEnv()->NewGlobalRef(obj);
     }
 
@@ -782,6 +785,32 @@ namespace olc::host
     bool Host_Android::SetFullScreen(olc::Window *pWindow, const bool bFullScreen)
     {
         return false;
+    }
+
+    JNIScope::JNIScope()
+    {
+        JavaVM* jvm = JNI::GetJVM();
+        if (!jvm) return;
+
+        jint status = jvm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
+        if (status == JNI_EDETACHED)
+        {
+            if (jvm->AttachCurrentThread(&env, nullptr) == JNI_OK)
+            {
+                attachedByScope = true;
+            }
+        }
+    }
+
+    JNIScope::~JNIScope()
+    {
+        if (attachedByScope)
+        {
+            if (JavaVM* jvm = JNI::GetJVM())
+            {
+                jvm->DetachCurrentThread();
+            }
+        }
     }
 }
 

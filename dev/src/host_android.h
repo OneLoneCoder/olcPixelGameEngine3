@@ -7,10 +7,8 @@
 
 //! START STDHEADER GLOBAL
 #include <atomic>
-#include <array>
 #include <string>
 #include <functional>
-#include <thread>
 //! END STDHEADER
 
 //! START DECLARATION
@@ -99,9 +97,25 @@ namespace olc::host
         static void Detach();
 
         static JNIEnv* GetEnv();
+        static JavaVM* GetJVM() { return jvm; }
 
     private:
         static JavaVM* jvm;
+    };
+
+    class JNIScope
+    {
+    public:
+        JNIScope();
+        ~JNIScope();
+
+        JNIScope(const JNIScope&) = delete;
+        JNIScope& operator=(const JNIScope&) = delete;
+
+        JNIEnv* Env() const { return env; }
+    private:
+        JNIEnv* env = nullptr;
+        bool attachedByScope = false;
     };
 
     class JNIObject
@@ -130,8 +144,17 @@ namespace olc::host
             Args&&... args
         )
         {
+            auto defaultReturn = []() -> R {
+                if constexpr (!std::is_same_v<R, void>) return R{};
+            };
+            
+            if (!obj) return defaultReturn();
+
             JNIEnv* env = JNI::GetEnv();
+
             jclass objClass = env->GetObjectClass(obj);
+            if (!objClass) return defaultReturn();
+
             jmethodID methodID = env->GetMethodID(
                 objClass,
                 methodName.c_str(),
@@ -139,74 +162,94 @@ namespace olc::host
             );
             env->DeleteLocalRef(objClass);
 
-            R result{};
+            if (!methodID)
+            {
+                if (env->ExceptionCheck())
+                {
+                    env->ExceptionDescribe();
+                    env->ExceptionClear();
+                }
+                return defaultReturn();
+            }
             
             if constexpr (std::is_same_v<R, void>)
             {
                 env->CallVoidMethod(obj, methodID, std::forward<Args>(args)...);
+                if (env->ExceptionCheck())
+                {
+                    env->ExceptionDescribe();
+                    env->ExceptionClear();
+                }
+                return;
             }
-            else if constexpr (std::is_same_v<R, jint>)
+            else
             {
-                result = env->CallIntMethod(obj, methodID,  std::forward<Args>(args)...);
-            }
-            else if constexpr (std::is_same_v<R, jboolean>)
-            {
-                result = env->CallBooleanMethod(obj, methodID,  std::forward<Args>(args)...);
-            }
-            else if constexpr (std::is_same_v<R, jbyte>)
-            {
-                result = env->CallByteMethod(obj, methodID,  std::forward<Args>(args)...);
-            }
-            else if constexpr (std::is_same_v<R, jchar>)
-            {
-                result = env->CallCharMethod(obj, methodID,  std::forward<Args>(args)...);
-            }
-            else if constexpr (std::is_same_v<R, jshort>)
-            {
-                result = env->CallShortMethod(obj, methodID,  std::forward<Args>(args)...);
-            }
-            else if constexpr (std::is_same_v<R, jlong>)
-            {
-                result = env->CallLongMethod(obj, methodID,  std::forward<Args>(args)...);
-            }
-            else if constexpr (std::is_same_v<R, jfloat>)
-            {
-                result = env->CallFloatMethod(obj, methodID,  std::forward<Args>(args)...);
-            }
-            else if constexpr (std::is_same_v<R, jdouble>)
-            {
-                result = env->CallDoubleMethod(obj, methodID,  std::forward<Args>(args)...);
-            }
-            else if constexpr (std::is_same_v<R, jobject> || std::is_same_v<R, JNIObject>)
-            {
-                jobject callResult = env->CallObjectMethod(obj, methodID, std::forward<Args>(args)...);
+                R result{};
+                
+                if constexpr (std::is_same_v<R, jint>)
+                {
+                    result = env->CallIntMethod(obj, methodID,  std::forward<Args>(args)...);
+                }
+                else if constexpr (std::is_same_v<R, jboolean>)
+                {
+                    result = env->CallBooleanMethod(obj, methodID,  std::forward<Args>(args)...);
+                }
+                else if constexpr (std::is_same_v<R, jbyte>)
+                {
+                    result = env->CallByteMethod(obj, methodID,  std::forward<Args>(args)...);
+                }
+                else if constexpr (std::is_same_v<R, jchar>)
+                {
+                    result = env->CallCharMethod(obj, methodID,  std::forward<Args>(args)...);
+                }
+                else if constexpr (std::is_same_v<R, jshort>)
+                {
+                    result = env->CallShortMethod(obj, methodID,  std::forward<Args>(args)...);
+                }
+                else if constexpr (std::is_same_v<R, jlong>)
+                {
+                    result = env->CallLongMethod(obj, methodID,  std::forward<Args>(args)...);
+                }
+                else if constexpr (std::is_same_v<R, jfloat>)
+                {
+                    result = env->CallFloatMethod(obj, methodID,  std::forward<Args>(args)...);
+                }
+                else if constexpr (std::is_same_v<R, jdouble>)
+                {
+                    result = env->CallDoubleMethod(obj, methodID,  std::forward<Args>(args)...);
+                }
+                else if constexpr (std::is_same_v<R, jobject> || std::is_same_v<R, JNIObject>)
+                {
+                    jobject callResult = env->CallObjectMethod(obj, methodID, std::forward<Args>(args)...);
+                    if (env->ExceptionCheck())
+                    {
+                        env->ExceptionDescribe();
+                        env->ExceptionClear();
+                        return {};
+                    }
+                    if constexpr (std::is_same_v<R, jobject>)
+                    {
+                        result = callResult;
+                    }
+                    else // JNIObject
+                    {
+                        result = JNIObject(callResult);
+                        if (callResult) env->DeleteLocalRef(callResult);
+                    }
+                }
+                else
+                {
+                    static_assert(sizeof(R) == 0, "Unsupported return type in JNIObject::Call");
+                }
+                
                 if (env->ExceptionCheck())
                 {
                     env->ExceptionDescribe();
                     env->ExceptionClear();
                     return {};
                 }
-                if constexpr (std::is_same_v<R, jobject>)
-                {
-                    result = callResult;
-                }
-                else // JNIObject
-                {
-                    result = JNIObject(callResult);
-                }
+                return result;
             }
-            else
-            {
-                static_assert(sizeof(R) == 0, "Unsupported return type in JNIObject::Call");
-            }
-            
-            if (env->ExceptionCheck())
-            {
-                env->ExceptionDescribe();
-                env->ExceptionClear();
-                return {};
-            }
-            return result;
         }
 
     private:
@@ -220,19 +263,17 @@ namespace olc::host
         {
             JNIEnv* env = JNI::GetEnv();
             jstring local = env->NewStringUTF(str.c_str());
-            jstr = static_cast<jstring>(env->NewGlobalRef(local));
-            env->DeleteLocalRef(local);
+            if (local)
+            {
+                jstr = static_cast<jstring>(env->NewGlobalRef(local));
+                env->DeleteLocalRef(local);
+            }
         }
 
         JNIString(jstring jstr)
         {
-            JNIEnv* env = JNI::GetEnv();
-            const char* chars = env->GetStringUTFChars(jstr, nullptr);
-            std::string str(chars);
-            env->ReleaseStringUTFChars(jstr, chars);
-            jstring local = env->NewStringUTF(str.c_str());
-            this->jstr = static_cast<jstring>(env->NewGlobalRef(local));
-            env->DeleteLocalRef(local);
+            if (!jstr) return;
+            this->jstr = static_cast<jstring>(JNI::GetEnv()->NewGlobalRef(jstr));
         }
 
         ~JNIString()
@@ -246,8 +287,13 @@ namespace olc::host
 
         operator std::string() const
         {
+            if (!jstr) return {};
+            
             JNIEnv* env = JNI::GetEnv();
+            
             const char* chars = env->GetStringUTFChars(jstr, nullptr);
+            if (!chars) return {};
+
             std::string result(chars);
             env->ReleaseStringUTFChars(jstr, chars);
             return result;
@@ -257,6 +303,10 @@ namespace olc::host
         {
             return jstr;
         }
+
+        // non-copyable
+        JNIString(const JNIString&) = delete;
+        JNIString& operator=(const JNIString&) = delete;
 
     private:
         jstring jstr = nullptr;
