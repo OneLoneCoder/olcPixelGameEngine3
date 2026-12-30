@@ -3,6 +3,8 @@
 //! START IMPLEMENTATION
 #include <android/input.h>
 #include <android/asset_manager.h>
+#include <game-activity/GameActivityEvents.h>
+#include <game-activity/native_app_glue/android_native_app_glue.h>
 
 namespace olc::host
 {
@@ -140,10 +142,17 @@ namespace olc::host
         host->OnAppCmd(app, cmd);
     }
 
-    static int32_t Android_onInputEvent(struct android_app* app, AInputEvent* event)
+    static bool Android_keyEventFilter(const GameActivityKeyEvent* event)
     {
-        auto host = reinterpret_cast<olc::host::Host_Android*>(app->userData);
-        return host->OnInputEvent(app, event);
+        switch (event->keyCode)
+        {
+            case AKEYCODE_POWER:
+            case AKEYCODE_VOLUME_UP:
+            case AKEYCODE_VOLUME_DOWN:
+                return false;
+            default:
+                return true;
+        }
     }
 
     bool Host_Android::StartSystem()
@@ -204,6 +213,10 @@ namespace olc::host
     bool Host_Android::StopSystem()
     {
         systemActive = false;
+        if (androidApp && androidApp->looper)
+        {
+            ALooper_wake(androidApp->looper);
+        }
         return true;
     }
 
@@ -214,7 +227,8 @@ namespace olc::host
 
     bool Host_Android::OnSystemTick()
     {
-        return pPrimaryPGE->OnContextTick();;
+        ProcessInputEvents();
+        return pPrimaryPGE->OnContextTick();
     }
 
     bool Host_Android::OnSystemThreadEnd()
@@ -271,81 +285,6 @@ namespace olc::host
         }
     }
 
-    int32_t Host_Android::OnInputEvent(AndroidApp *app, AInputEvent *event)
-    {
-        auto host = reinterpret_cast<olc::host::Host_Android*>(app->userData);
-        if (!host->pgeWindow) return 0;
-
-        auto type = AInputEvent_getType(event);
-        
-        if (type == AINPUT_EVENT_TYPE_MOTION) {
-            auto actionRaw = AMotionEvent_getAction(event);
-            auto actionMasked = actionRaw & AMOTION_EVENT_ACTION_MASK;
-            auto pointerIndex = (actionRaw & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
-            auto pointerCount = AMotionEvent_getPointerCount(event);
-
-            for (size_t pi = 0; pi < pointerCount; pi++) {
-                auto toolType = AMotionEvent_getToolType(event, pi);
-                switch (toolType) {
-                    case AMOTION_EVENT_TOOL_TYPE_MOUSE: handleMouse(pi, actionMasked, event); break;
-                    case AMOTION_EVENT_TOOL_TYPE_ERASER:
-                    case AMOTION_EVENT_TOOL_TYPE_STYLUS: handleStylus(pi, actionMasked, event); break;
-                    case AMOTION_EVENT_TOOL_TYPE_FINGER: handleFinger(pi, actionMasked, event); break;
-                    default: break;
-                }
-            }
-
-            return 1;
-        }
-        else if (type == AINPUT_EVENT_TYPE_KEY)
-        {
-            int32_t keyCode = AKeyEvent_getKeyCode(event);
-            int32_t action = AKeyEvent_getAction(event);
-            int32_t meta = AKeyEvent_getMetaState(event);
-
-            auto entry = ((keyCode > 0) && keyCode < ANDROID_KEY_MAX) ? AndroidKeyMap[keyCode] : KeyEntry{Key::NONE, false};
-
-            shiftOn =
-                (meta & AMETA_SHIFT_ON) != 0 ||
-                (meta & AMETA_SHIFT_LEFT_ON) != 0 ||
-                (meta & AMETA_SHIFT_RIGHT_ON) != 0 ||
-                (meta & AMETA_CAPS_LOCK_ON) != 0 ||
-                entry.shiftOn;
-
-            if (entry.key != Key::NONE)
-            {
-                pgeWindow->olc_OnKeyPress(Key::SHIFT, shiftOn);
-                if (action == AKEY_EVENT_ACTION_DOWN)
-                {
-                    pgeWindow->olc_OnKeyPress(entry.key, true);
-                }
-                else if (action == AKEY_EVENT_ACTION_UP)
-                {
-                    pgeWindow->olc_OnKeyPress(entry.key, false);
-                }
-            }
-
-            if (keyCode == AKEYCODE_POWER)
-            {
-                // Behaviour: CMD_PAUSE -> CMD_SAVE_STATE -> CMD_STOP -> CMD_CONFIG_CHANGED -> CMD_LOST_FOCUS
-                // Resuming Behaviour: CMD_START -> CMD_RESUME -> CMD_CONFIG_CHANGED -> CMD_CONFIG_CHANGED -> CMD_GAINED_FOCUS
-                return 0;
-            }
-            else if ((keyCode == AKEYCODE_BACK) || (keyCode == AKEYCODE_MENU))
-            {
-                return 1;
-            }
-            else if ((keyCode == AKEYCODE_VOLUME_UP) || (keyCode == AKEYCODE_VOLUME_DOWN))
-            {
-                return 0;
-            }
-
-            return 0;
-        }
-
-        return 0;
-    }
-
     bool Host_Android::AddWindowFrame(olc::Window *pWindow, const vi2d &vWindowPos,
                                       const vi2d &vWindowSize, const bool bFullScreen)
     {
@@ -377,7 +316,7 @@ namespace olc::host
     {
         JNIScope jniScope;
 
-        JNIObject activity(androidApp->activity->clazz);
+        JNIObject activity(androidApp->activity->javaGameActivity);
 
         auto param = JNIString("input_method");
         JNIObject imm = activity.Call<JNIObject>(
@@ -437,64 +376,18 @@ namespace olc::host
 
     void Host_Android::ShowKeyboard(bool bShow)
     {
-        JNIObject activity(androidApp->activity->clazz);
-
-        auto param = JNIString("input_method");
-        auto imm = activity.Call<JNIObject>(
-            "getSystemService",
-            "(Ljava/lang/String;)Ljava/lang/Object;",
-            *param
-        );
-        if (!imm) return;
-
-        auto window = activity.Call<JNIObject>(
-            "getWindow",
-            "()Landroid/view/Window;"
-        );
-        if (!window) return;
-
-        auto decor = window.Call<JNIObject>(
-            "getDecorView",
-            "()Landroid/view/View;"
-        );
-        if (!decor) return;
-
         if (bShow)
-        {
-            decor.Call<jboolean>(
-                "requestFocus",
-                "()Z"
-            );
-            imm.Call<jboolean>(
-                "showSoftInput",
-                "(Landroid/view/View;I)Z",
-                *decor,
-                0
-            );
-        }
+            GameActivity_showSoftInput(androidApp->activity, 0);
         else
-        {
-            auto token = decor.Call<JNIObject>(
-                "getWindowToken",
-                "()Landroid/os/IBinder;"
-            );
-            if (!token) return;
-            imm.Call<jboolean>(
-                "hideSoftInputFromWindow",
-                "(Landroid/os/IBinder;I)Z",
-                *token,
-                0
-            );
-        }
-
-        JNI::Detach();
+            GameActivity_hideSoftInput(androidApp->activity, 0);
     }
 
     Host_Android::Host_Android()
     {
         androidApp->onAppCmd = Android_onAppCmd;
-        androidApp->onInputEvent = Android_onInputEvent;
         androidApp->userData = this;
+        android_app_set_motion_event_filter(androidApp, nullptr);
+        android_app_set_key_event_filter(androidApp, Android_keyEventFilter);
     }
 
     void JNI::Init(AndroidApp *app)
@@ -586,35 +479,48 @@ namespace olc::host
         return content;
     }
 
-    void Host_Android::handleMouse(size_t id, int32_t action, AInputEvent *event)
+    void Host_Android::handleMouse(size_t pointerIndex, int32_t actionMasked, const GameActivityMotionEvent* event)
     {
-        auto fnGetButton = [&event]() {
-            int32_t buttons = AMotionEvent_getButtonState(event);
-            if (buttons & AMOTION_EVENT_BUTTON_PRIMARY) return 0;
-            if (buttons & AMOTION_EVENT_BUTTON_SECONDARY) return 1;
-            if (buttons & AMOTION_EVENT_BUTTON_TERTIARY) return 2;
-            if (buttons & AMOTION_EVENT_BUTTON_BACK) return 3;
-            if (buttons & AMOTION_EVENT_BUTTON_FORWARD) return 4;
+        const GameActivityPointerAxes& ptr = event->pointers[pointerIndex];
+
+        auto fnMapButton = [](int32_t mask) -> int32_t {
+            if (mask & AMOTION_EVENT_BUTTON_PRIMARY) return 0;
+            if (mask & AMOTION_EVENT_BUTTON_SECONDARY) return 1;
+            if (mask & AMOTION_EVENT_BUTTON_TERTIARY) return 2;
+            if (mask & AMOTION_EVENT_BUTTON_BACK) return 3;
+            if (mask & AMOTION_EVENT_BUTTON_FORWARD) return 4;
             return -1;
         };
 
         pgeWindow->olc_OnMouseMove({
-            static_cast<int32_t>(AMotionEvent_getX(event, id)),
-            static_cast<int32_t>(AMotionEvent_getY(event, id)),
+            static_cast<int32_t>(GameActivityPointerAxes_getX(&ptr)),
+            static_cast<int32_t>(GameActivityPointerAxes_getY(&ptr)),
         });
 
-        switch (action) {
+        switch (actionMasked) {
             case AMOTION_EVENT_ACTION_DOWN:
             case AMOTION_EVENT_ACTION_POINTER_DOWN:
-                pgeWindow->olc_OnMouseButton(fnGetButton(), true);
+            case AMOTION_EVENT_ACTION_BUTTON_PRESS:
+                {
+                    int32_t btn = fnMapButton(event->actionButton ? event->actionButton : event->buttonState);
+                    if (btn >= 0) {
+                        pgeWindow->olc_OnMouseButton(static_cast<uint8_t>(btn), true);
+                    }
+                }
                 break;
             case AMOTION_EVENT_ACTION_UP:
             case AMOTION_EVENT_ACTION_POINTER_UP:
-                pgeWindow->olc_OnMouseButton(fnGetButton(), false);
-                break;
-            case AMOTION_EVENT_AXIS_WHEEL:
+            case AMOTION_EVENT_ACTION_BUTTON_RELEASE:
                 {
-                    float vScroll = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_VSCROLL, id);
+                    int32_t btn = fnMapButton(event->actionButton ? event->actionButton : event->buttonState);
+                    if (btn >= 0) {
+                        pgeWindow->olc_OnMouseButton(static_cast<uint8_t>(btn), false);
+                    }
+                }
+                break;
+            case AMOTION_EVENT_ACTION_SCROLL:
+                {
+                    float vScroll = GameActivityPointerAxes_getAxisValue(&ptr, AMOTION_EVENT_AXIS_VSCROLL);
                     if (vScroll != 0.0f) {
                         pgeWindow->olc_OnMouseWheel(static_cast<int32_t>(vScroll * 120.0f));
                     }
@@ -625,28 +531,31 @@ namespace olc::host
         }
     }
 
-    void Host_Android::handleStylus(size_t id, int32_t action, AInputEvent *event)
+    void Host_Android::handleStylus(size_t pointerIndex, int32_t actionMasked, const GameActivityMotionEvent* event)
     {
-        float pressure = AMotionEvent_getPressure(event, id);
+        const GameActivityPointerAxes& ptr = event->pointers[pointerIndex];
+        const uint32_t touchId = static_cast<uint32_t>(ptr.id);
+
+        float pressure = GameActivityPointerAxes_getPressure(&ptr);
         pressure = std::clamp(pressure, 0.0f, 1.0f); // It can exceed 1.0f on some devices
         
-        float ellipseX = AMotionEvent_getToolMajor(event, id);
-        float ellipseY = AMotionEvent_getToolMinor(event, id);
+        float ellipseX = GameActivityPointerAxes_getToolMajor(&ptr);
+        float ellipseY = GameActivityPointerAxes_getToolMinor(&ptr);
 
         // radians, 0 = vertical, positive = clockwise tilt in the plane of the screen
-        float orientation = AMotionEvent_getOrientation(event, id);
+        float orientation = GameActivityPointerAxes_getOrientation(&ptr);
 
         // angle of the stylus away from perpendicular to the screen, radians, 0 = straight up
-        float axisTilt = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_TILT, id);
+        float axisTilt = GameActivityPointerAxes_getAxisValue(&ptr, AMOTION_EVENT_AXIS_TILT);
 
-        switch (action) {
+        switch (actionMasked) {
             case AMOTION_EVENT_ACTION_DOWN:
             case AMOTION_EVENT_ACTION_POINTER_DOWN:
                 pgeWindow->olc_OnTouch(
-                    id,
+                    touchId,
                     {
-                        AMotionEvent_getX(event, id),
-                        AMotionEvent_getY(event, id)
+                        GameActivityPointerAxes_getX(&ptr),
+                        GameActivityPointerAxes_getY(&ptr)
                     },
                     true,
                     false,
@@ -661,10 +570,10 @@ namespace olc::host
             case AMOTION_EVENT_ACTION_UP:
             case AMOTION_EVENT_ACTION_POINTER_UP:
                 pgeWindow->olc_OnTouch(
-                    id,
+                    touchId,
                     {
-                        AMotionEvent_getX(event, id),
-                        AMotionEvent_getY(event, id)
+                        GameActivityPointerAxes_getX(&ptr),
+                        GameActivityPointerAxes_getY(&ptr)
                     },
                     false,
                     true,
@@ -677,10 +586,10 @@ namespace olc::host
                 break;
             case AMOTION_EVENT_ACTION_MOVE:
                 pgeWindow->olc_OnTouch(
-                    id,
+                    touchId,
                     {
-                        AMotionEvent_getX(event, id),
-                        AMotionEvent_getY(event, id)
+                        GameActivityPointerAxes_getX(&ptr),
+                        GameActivityPointerAxes_getY(&ptr)
                     },
                     false,
                     false,
@@ -696,20 +605,23 @@ namespace olc::host
         }
     }
 
-    void Host_Android::handleFinger(size_t id, int32_t action, AInputEvent *event)
+    void Host_Android::handleFinger(size_t pointerIndex, int32_t actionMasked, const GameActivityMotionEvent* event)
     {
-        float size = AMotionEvent_getSize(event, id);
-        float pressure = AMotionEvent_getPressure(event, id);
+        const GameActivityPointerAxes& ptr = event->pointers[pointerIndex];
+        const uint32_t touchId = static_cast<uint32_t>(ptr.id);
+
+        float size = GameActivityPointerAxes_getSize(&ptr);
+        float pressure = GameActivityPointerAxes_getPressure(&ptr);
         pressure = std::clamp(pressure, 0.0f, 1.0f); // It can exceed 1.0f on some devices
 
-        switch (action) {
+        switch (actionMasked) {
             case AMOTION_EVENT_ACTION_DOWN:
             case AMOTION_EVENT_ACTION_POINTER_DOWN:
                 pgeWindow->olc_OnTouch(
-                    id,
+                    touchId,
                     {
-                        AMotionEvent_getX(event, id),
-                        AMotionEvent_getY(event, id)
+                        GameActivityPointerAxes_getX(&ptr),
+                        GameActivityPointerAxes_getY(&ptr)
                     },
                     true,
                     false,
@@ -722,10 +634,10 @@ namespace olc::host
             case AMOTION_EVENT_ACTION_UP:
             case AMOTION_EVENT_ACTION_POINTER_UP:
                 pgeWindow->olc_OnTouch(
-                    id,
+                    touchId,
                     {
-                        AMotionEvent_getX(event, id),
-                        AMotionEvent_getY(event, id)
+                        GameActivityPointerAxes_getX(&ptr),
+                        GameActivityPointerAxes_getY(&ptr)
                     },
                     false,
                     true,
@@ -736,10 +648,10 @@ namespace olc::host
                 break;
             case AMOTION_EVENT_ACTION_MOVE:
                 pgeWindow->olc_OnTouch(
-                    id,
+                    touchId,
                     {
-                        AMotionEvent_getX(event, id),
-                        AMotionEvent_getY(event, id)
+                        GameActivityPointerAxes_getX(&ptr),
+                        GameActivityPointerAxes_getY(&ptr)
                     },
                     false,
                     false,
@@ -812,6 +724,110 @@ namespace olc::host
             }
         }
     }
+
+    void Host_Android::ProcessInputEvents()
+    {
+        if (!pgeWindow) return;
+
+        android_input_buffer* inputBuffer = android_app_swap_input_buffers(androidApp);
+        if (!inputBuffer) return;
+
+        for (uint64_t i = 0; i < inputBuffer->motionEventsCount; ++i)
+        {
+            OnMotionEvent(&inputBuffer->motionEvents[i]);
+        }
+        android_app_clear_motion_events(inputBuffer);
+
+        for (uint64_t i = 0; i < inputBuffer->keyEventsCount; ++i)
+        {
+            OnKeyEvent(&inputBuffer->keyEvents[i]);
+        }
+        android_app_clear_key_events(inputBuffer);
+    }
+
+    void Host_Android::OnMotionEvent(const GameActivityMotionEvent* event)
+    {
+        if (!pgeWindow || !event) return;
+
+        const int32_t actionRaw = event->action;
+        const int32_t actionMasked = actionRaw & AMOTION_EVENT_ACTION_MASK;
+
+        const size_t pointerIndex = static_cast<size_t>(
+            (actionRaw & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT
+        );
+        const size_t pointerCount = event->pointerCount;
+
+        auto fnDispatchPointer = [&](size_t pidx) {
+            const auto& ptr = event->pointers[pidx];
+            switch (ptr.toolType)
+            {
+                case AMOTION_EVENT_TOOL_TYPE_MOUSE: handleMouse(pidx, actionMasked, event); break;
+                case AMOTION_EVENT_TOOL_TYPE_ERASER:
+                case AMOTION_EVENT_TOOL_TYPE_STYLUS: handleStylus(pidx, actionMasked, event); break;
+                case AMOTION_EVENT_TOOL_TYPE_FINGER: handleFinger(pidx, actionMasked, event); break;
+                default: break;
+            }
+        };
+
+        switch (actionMasked)
+        {
+            case AMOTION_EVENT_ACTION_DOWN:
+            case AMOTION_EVENT_ACTION_UP:
+            case AMOTION_EVENT_ACTION_POINTER_DOWN:
+            case AMOTION_EVENT_ACTION_POINTER_UP:
+            case AMOTION_EVENT_ACTION_BUTTON_PRESS:
+            case AMOTION_EVENT_ACTION_BUTTON_RELEASE:
+            case AMOTION_EVENT_ACTION_SCROLL:
+                if (pointerIndex < pointerCount) {
+                    fnDispatchPointer(pointerIndex);
+                }
+                break;
+
+            case AMOTION_EVENT_ACTION_MOVE:
+            case AMOTION_EVENT_ACTION_HOVER_MOVE:
+            case AMOTION_EVENT_ACTION_CANCEL:
+                for (size_t pidx = 0; pidx < pointerCount; ++pidx) {
+                    fnDispatchPointer(pidx);
+                }
+                break;
+
+            default:
+                break;
+        }
+    }
+
+    void Host_Android::OnKeyEvent(const GameActivityKeyEvent* event)
+    {
+        if (!pgeWindow || !event) return;
+
+        const int32_t keyCode = event->keyCode;
+        const int32_t action = event->action;
+        const int32_t meta = event->metaState;
+
+        auto entry = (keyCode > 0 && static_cast<size_t>(keyCode) < ANDROID_KEY_MAX)
+            ? AndroidKeyMap[keyCode]
+            : KeyEntry{Key::NONE, false};
+
+        shiftOn =
+            (meta & AMETA_SHIFT_ON) != 0 ||
+            (meta & AMETA_SHIFT_LEFT_ON) != 0 ||
+            (meta & AMETA_SHIFT_RIGHT_ON) != 0 ||
+            (meta & AMETA_CAPS_LOCK_ON) != 0 ||
+            entry.shiftOn;
+
+        if (entry.key != Key::NONE)
+        {
+            pgeWindow->olc_OnKeyPress(Key::SHIFT, shiftOn);
+            if (action == AKEY_EVENT_ACTION_DOWN)
+            {
+                pgeWindow->olc_OnKeyPress(entry.key, true);
+            }
+            else if (action == AKEY_EVENT_ACTION_UP)
+            {
+                pgeWindow->olc_OnKeyPress(entry.key, false);
+            }
+        }
+    }
 }
 
 void android_main(struct android_app* app)
@@ -824,13 +840,13 @@ void android_main(struct android_app* app)
 
     (void)main(1, argv);
 
-    ANativeActivity_finish(app->activity);
+    GameActivity_finish(app->activity);
 
     while (!app->destroyRequested) {
         int events;
         struct android_poll_source* source;
 
-        if (ALooper_pollOnce(0, nullptr, &events, (void**)&source) > ALOOPER_POLL_TIMEOUT) {
+        if (ALooper_pollOnce(-1, nullptr, &events, (void**)&source) >= 0) {
             if (source) {
                 source->process(app, source);
             }

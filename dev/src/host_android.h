@@ -12,7 +12,7 @@
 //! END STDHEADER
 
 //! START DECLARATION
-#include <android_native_app_glue.h>
+#include <game-activity/native_app_glue/android_native_app_glue.h>
 #include <android/log.h>
 #include <jni.h>
 
@@ -64,7 +64,10 @@ namespace olc::host
         bool SetFullScreen(olc::Window* pWindow, const bool bFullScreen) override;
 
         void OnAppCmd(AndroidApp* app, int32_t cmd);
-        int32_t OnInputEvent(AndroidApp* app, AInputEvent* event);
+
+        void ProcessInputEvents();
+        void OnMotionEvent(const GameActivityMotionEvent* event);
+        void OnKeyEvent(const GameActivityKeyEvent* event);
 
         bool IsInitialized() const { return initialized.load(); }
 
@@ -80,9 +83,9 @@ namespace olc::host
         std::atomic<bool> initialized{false}, systemActive{false};
         bool shiftOn = false;
 
-        void handleMouse(size_t id, int32_t action, AInputEvent* event);
-        void handleStylus(size_t id, int32_t action, AInputEvent* event);
-        void handleFinger(size_t id, int32_t action, AInputEvent* event);
+        void handleMouse(size_t pointerIndex, int32_t actionMasked, const GameActivityMotionEvent* event);
+        void handleStylus(size_t pointerIndex, int32_t actionMasked, const GameActivityMotionEvent* event);
+        void handleFinger(size_t pointerIndex, int32_t actionMasked, const GameActivityMotionEvent* event);
 
         void PollEvents(
             const std::function<bool()>& funcContinue,
