@@ -6651,7 +6651,7 @@ namespace olc::host
 
 #if OLC_HOST == OLC_HOST_ANDROID
 
-#include <android_native_app_glue.h>
+#include <game-activity/native_app_glue/android_native_app_glue.h>
 #include <android/log.h>
 #include <jni.h>
 
@@ -6703,7 +6703,10 @@ namespace olc::host
         bool SetFullScreen(olc::Window* pWindow, const bool bFullScreen) override;
 
         void OnAppCmd(AndroidApp* app, int32_t cmd);
-        int32_t OnInputEvent(AndroidApp* app, AInputEvent* event);
+
+        void ProcessInputEvents();
+        void OnMotionEvent(const GameActivityMotionEvent* event);
+        void OnKeyEvent(const GameActivityKeyEvent* event);
 
         bool IsInitialized() const { return initialized.load(); }
 
@@ -6713,15 +6716,26 @@ namespace olc::host
         std::vector<uint8_t> OpenFile(const std::string& sFileName);
         std::string OpenTextFile(const std::string& sFileName);
 
+        // TODO: helpers to get screen size (temporary)
+        static olc::vi2d GetDisplaySize();
+        static olc::vi2d GetScreenSize(const olc::vi2d& vPixelSize);
+
         static AndroidApp* androidApp;
     protected:
         olc::Window* pgeWindow = nullptr;
         std::atomic<bool> initialized{false}, systemActive{false};
+
+        std::mutex lifecycleMutex;
+        std::condition_variable lifecycleCV;
+        bool hasWindow = false;
+        bool surfaceReleased = false;
+        bool surfaceRecreatePending = false;
+
         bool shiftOn = false;
 
-        void handleMouse(size_t id, int32_t action, AInputEvent* event);
-        void handleStylus(size_t id, int32_t action, AInputEvent* event);
-        void handleFinger(size_t id, int32_t action, AInputEvent* event);
+        void handleMouse(size_t pointerIndex, int32_t actionMasked, const GameActivityMotionEvent* event);
+        void handleStylus(size_t pointerIndex, int32_t actionMasked, const GameActivityMotionEvent* event);
+        void handleFinger(size_t pointerIndex, int32_t actionMasked, const GameActivityMotionEvent* event);
 
         void PollEvents(
             const std::function<bool()>& funcContinue,
@@ -6736,9 +6750,25 @@ namespace olc::host
         static void Detach();
 
         static JNIEnv* GetEnv();
+        static JavaVM* GetJVM() { return jvm; }
 
     private:
         static JavaVM* jvm;
+    };
+
+    class JNIScope
+    {
+    public:
+        JNIScope();
+        ~JNIScope();
+
+        JNIScope(const JNIScope&) = delete;
+        JNIScope& operator=(const JNIScope&) = delete;
+
+        JNIEnv* Env() const { return env; }
+    private:
+        JNIEnv* env = nullptr;
+        bool attachedByScope = false;
     };
 
     class JNIObject
@@ -6767,8 +6797,17 @@ namespace olc::host
             Args&&... args
         )
         {
+            auto defaultReturn = []() -> R {
+                if constexpr (!std::is_same_v<R, void>) return R{};
+            };
+            
+            if (!obj) return defaultReturn();
+
             JNIEnv* env = JNI::GetEnv();
+
             jclass objClass = env->GetObjectClass(obj);
+            if (!objClass) return defaultReturn();
+
             jmethodID methodID = env->GetMethodID(
                 objClass,
                 methodName.c_str(),
@@ -6776,74 +6815,94 @@ namespace olc::host
             );
             env->DeleteLocalRef(objClass);
 
-            R result{};
+            if (!methodID)
+            {
+                if (env->ExceptionCheck())
+                {
+                    env->ExceptionDescribe();
+                    env->ExceptionClear();
+                }
+                return defaultReturn();
+            }
             
             if constexpr (std::is_same_v<R, void>)
             {
                 env->CallVoidMethod(obj, methodID, std::forward<Args>(args)...);
+                if (env->ExceptionCheck())
+                {
+                    env->ExceptionDescribe();
+                    env->ExceptionClear();
+                }
+                return;
             }
-            else if constexpr (std::is_same_v<R, jint>)
+            else
             {
-                result = env->CallIntMethod(obj, methodID,  std::forward<Args>(args)...);
-            }
-            else if constexpr (std::is_same_v<R, jboolean>)
-            {
-                result = env->CallBooleanMethod(obj, methodID,  std::forward<Args>(args)...);
-            }
-            else if constexpr (std::is_same_v<R, jbyte>)
-            {
-                result = env->CallByteMethod(obj, methodID,  std::forward<Args>(args)...);
-            }
-            else if constexpr (std::is_same_v<R, jchar>)
-            {
-                result = env->CallCharMethod(obj, methodID,  std::forward<Args>(args)...);
-            }
-            else if constexpr (std::is_same_v<R, jshort>)
-            {
-                result = env->CallShortMethod(obj, methodID,  std::forward<Args>(args)...);
-            }
-            else if constexpr (std::is_same_v<R, jlong>)
-            {
-                result = env->CallLongMethod(obj, methodID,  std::forward<Args>(args)...);
-            }
-            else if constexpr (std::is_same_v<R, jfloat>)
-            {
-                result = env->CallFloatMethod(obj, methodID,  std::forward<Args>(args)...);
-            }
-            else if constexpr (std::is_same_v<R, jdouble>)
-            {
-                result = env->CallDoubleMethod(obj, methodID,  std::forward<Args>(args)...);
-            }
-            else if constexpr (std::is_same_v<R, jobject> || std::is_same_v<R, JNIObject>)
-            {
-                jobject callResult = env->CallObjectMethod(obj, methodID, std::forward<Args>(args)...);
+                R result{};
+                
+                if constexpr (std::is_same_v<R, jint>)
+                {
+                    result = env->CallIntMethod(obj, methodID,  std::forward<Args>(args)...);
+                }
+                else if constexpr (std::is_same_v<R, jboolean>)
+                {
+                    result = env->CallBooleanMethod(obj, methodID,  std::forward<Args>(args)...);
+                }
+                else if constexpr (std::is_same_v<R, jbyte>)
+                {
+                    result = env->CallByteMethod(obj, methodID,  std::forward<Args>(args)...);
+                }
+                else if constexpr (std::is_same_v<R, jchar>)
+                {
+                    result = env->CallCharMethod(obj, methodID,  std::forward<Args>(args)...);
+                }
+                else if constexpr (std::is_same_v<R, jshort>)
+                {
+                    result = env->CallShortMethod(obj, methodID,  std::forward<Args>(args)...);
+                }
+                else if constexpr (std::is_same_v<R, jlong>)
+                {
+                    result = env->CallLongMethod(obj, methodID,  std::forward<Args>(args)...);
+                }
+                else if constexpr (std::is_same_v<R, jfloat>)
+                {
+                    result = env->CallFloatMethod(obj, methodID,  std::forward<Args>(args)...);
+                }
+                else if constexpr (std::is_same_v<R, jdouble>)
+                {
+                    result = env->CallDoubleMethod(obj, methodID,  std::forward<Args>(args)...);
+                }
+                else if constexpr (std::is_same_v<R, jobject> || std::is_same_v<R, JNIObject>)
+                {
+                    jobject callResult = env->CallObjectMethod(obj, methodID, std::forward<Args>(args)...);
+                    if (env->ExceptionCheck())
+                    {
+                        env->ExceptionDescribe();
+                        env->ExceptionClear();
+                        return {};
+                    }
+                    if constexpr (std::is_same_v<R, jobject>)
+                    {
+                        result = callResult;
+                    }
+                    else // JNIObject
+                    {
+                        result = JNIObject(callResult);
+                        if (callResult) env->DeleteLocalRef(callResult);
+                    }
+                }
+                else
+                {
+                    static_assert(sizeof(R) == 0, "Unsupported return type in JNIObject::Call");
+                }
+                
                 if (env->ExceptionCheck())
                 {
                     env->ExceptionDescribe();
                     env->ExceptionClear();
                     return {};
                 }
-                if constexpr (std::is_same_v<R, jobject>)
-                {
-                    result = callResult;
-                }
-                else // JNIObject
-                {
-                    result = JNIObject(callResult);
-                }
+                return result;
             }
-            else
-            {
-                static_assert(sizeof(R) == 0, "Unsupported return type in JNIObject::Call");
-            }
-            
-            if (env->ExceptionCheck())
-            {
-                env->ExceptionDescribe();
-                env->ExceptionClear();
-                return {};
-            }
-            return result;
         }
 
     private:
@@ -6857,19 +6916,17 @@ namespace olc::host
         {
             JNIEnv* env = JNI::GetEnv();
             jstring local = env->NewStringUTF(str.c_str());
-            jstr = static_cast<jstring>(env->NewGlobalRef(local));
-            env->DeleteLocalRef(local);
+            if (local)
+            {
+                jstr = static_cast<jstring>(env->NewGlobalRef(local));
+                env->DeleteLocalRef(local);
+            }
         }
 
         JNIString(jstring jstr)
         {
-            JNIEnv* env = JNI::GetEnv();
-            const char* chars = env->GetStringUTFChars(jstr, nullptr);
-            std::string str(chars);
-            env->ReleaseStringUTFChars(jstr, chars);
-            jstring local = env->NewStringUTF(str.c_str());
-            this->jstr = static_cast<jstring>(env->NewGlobalRef(local));
-            env->DeleteLocalRef(local);
+            if (!jstr) return;
+            this->jstr = static_cast<jstring>(JNI::GetEnv()->NewGlobalRef(jstr));
         }
 
         ~JNIString()
@@ -6883,8 +6940,13 @@ namespace olc::host
 
         operator std::string() const
         {
+            if (!jstr) return {};
+            
             JNIEnv* env = JNI::GetEnv();
+            
             const char* chars = env->GetStringUTFChars(jstr, nullptr);
+            if (!chars) return {};
+
             std::string result(chars);
             env->ReleaseStringUTFChars(jstr, chars);
             return result;
@@ -6894,6 +6956,10 @@ namespace olc::host
         {
             return jstr;
         }
+
+        // non-copyable
+        JNIString(const JNIString&) = delete;
+        JNIString& operator=(const JNIString&) = delete;
 
     private:
         jstring jstr = nullptr;
@@ -14876,6 +14942,9 @@ namespace olc::host
 #if OLC_HOST == OLC_HOST_ANDROID
 #include <android/input.h>
 #include <android/asset_manager.h>
+#include <android/native_window.h>
+#include <game-activity/GameActivityEvents.h>
+#include <game-activity/native_app_glue/android_native_app_glue.h>
 
 namespace olc::host
 {
@@ -15013,10 +15082,17 @@ namespace olc::host
         host->OnAppCmd(app, cmd);
     }
 
-    static int32_t Android_onInputEvent(struct android_app* app, AInputEvent* event)
+    static bool Android_keyEventFilter(const GameActivityKeyEvent* event)
     {
-        auto host = reinterpret_cast<olc::host::Host_Android*>(app->userData);
-        return host->OnInputEvent(app, event);
+        switch (event->keyCode)
+        {
+            case AKEYCODE_POWER:
+            case AKEYCODE_VOLUME_UP:
+            case AKEYCODE_VOLUME_DOWN:
+                return false;
+            default:
+                return true;
+        }
     }
 
     bool Host_Android::StartSystem()
@@ -15065,7 +15141,7 @@ namespace olc::host
             true
         );
 
-        systemActive = false;
+        StopSystem();
         if (threadSys.joinable())
         {
             threadSys.join();
@@ -15076,7 +15152,15 @@ namespace olc::host
 
     bool Host_Android::StopSystem()
     {
-        systemActive = false;
+        {
+            std::lock_guard<std::mutex> lock(lifecycleMutex);
+            systemActive = false;
+        }
+        lifecycleCV.notify_all();
+        if (androidApp && androidApp->looper)
+        {
+            ALooper_wake(androidApp->looper);
+        }
         return true;
     }
 
@@ -15087,7 +15171,50 @@ namespace olc::host
 
     bool Host_Android::OnSystemTick()
     {
-        return pPrimaryPGE->OnContextTick();;
+        {
+            std::unique_lock<std::mutex> lock(lifecycleMutex);
+            if (!hasWindow)
+            {
+                if (!surfaceReleased)
+                {
+                    if (pPrimaryPGE && pPrimaryPGE->gpu)
+                    {
+                        lock.unlock();
+                        pPrimaryPGE->gpu->RetargetDevice({nullptr});
+                        lock.lock();
+                    }
+                    surfaceReleased = true;
+                    lifecycleCV.notify_all();
+                }
+
+                lifecycleCV.wait(lock, [this]() {
+                    return hasWindow || !systemActive.load();
+                });
+
+                if (!systemActive.load()) return false;
+            }
+
+            if (surfaceRecreatePending)
+            {
+                ANativeWindow* window = androidApp ? androidApp->window : nullptr;
+                surfaceRecreatePending = false;
+                surfaceReleased = false;
+                lock.unlock();
+
+                if (!window || !pPrimaryPGE || !pPrimaryPGE->gpu ||
+                    !pPrimaryPGE->gpu->RetargetDevice({ reinterpret_cast<void*>(window) }))
+                {
+                    LOGE("Failed to recreate EGL surface on resume");
+                    return false;
+                }
+
+                // Prevent a large fElapsedTime spike after returning from background
+                pPrimaryPGE->timeFrame2 = std::chrono::steady_clock::now();
+            }
+        }
+
+        ProcessInputEvents();
+        return pPrimaryPGE->OnContextTick();
     }
 
     bool Host_Android::OnSystemThreadEnd()
@@ -15111,25 +15238,52 @@ namespace olc::host
         auto host = reinterpret_cast<olc::host::Host_Android*>(app->userData);
         if (!host->pgeWindow) return;
 
+        auto fnUpdateWindowSize = [host, app]() {
+            if (app->window)
+            {
+                const int32_t w = ANativeWindow_getWidth(app->window);
+                const int32_t h = ANativeWindow_getHeight(app->window);
+                host->pgeWindow->olc_OnWindowSize({ w, h });
+                LOGD("Window size updated: %dx%d", w, h);
+            }
+        };
+
         switch (cmd) {
             case APP_CMD_WINDOW_RESIZED:
-                host->pgeWindow->olc_OnWindowSize({
-                  ANativeWindow_getWidth(app->window),
-                  ANativeWindow_getHeight(app->window)
-                });
-                LOGD("APP_CMD_WINDOW_RESIZED: %dx%d",
-                      ANativeWindow_getWidth(app->window),
-                      ANativeWindow_getHeight(app->window));
+            case APP_CMD_CONTENT_RECT_CHANGED:
+            case APP_CMD_WINDOW_INSETS_CHANGED:
+                fnUpdateWindowSize();
                 break;
             case APP_CMD_INIT_WINDOW:
                 if (app->window) {
-                    host->initialized = true;
+                    fnUpdateWindowSize();
+                    {
+                        std::lock_guard<std::mutex> lock(host->lifecycleMutex);
+                        host->hasWindow = true;
+                        if (host->initialized.load())
+                        {
+                            host->surfaceRecreatePending = true;
+                        }
+                        host->initialized = true;
+                    }
+                    host->lifecycleCV.notify_all();
                     LOGD("APP_CMD_INIT_WINDOW received with Window");
                 }
                 break;
             case APP_CMD_TERM_WINDOW: {
-                host->pgeWindow->olc_OnWindowClose();
-                host->initialized = false;
+                std::unique_lock<std::mutex> lock(host->lifecycleMutex);
+                host->hasWindow = false;
+                host->surfaceRecreatePending = false;
+                if (host->systemActive.load())
+                {
+                    host->lifecycleCV.wait(lock, [host]() {
+                        return host->surfaceReleased || !host->systemActive.load();
+                    });
+                }
+                else
+                {
+                    host->initialized = false;
+                }
                 LOGD("APP_CMD_TERM_WINDOW received");
             } break;
             case APP_CMD_GAINED_FOCUS: {
@@ -15140,83 +15294,13 @@ namespace olc::host
                 LOGD("APP_CMD_LOST_FOCUS received");
                 host->pgeWindow->olc_OnFocus(false);
             } break;
+            case APP_CMD_DESTROY: {
+                LOGD("APP_CMD_DESTROY received");
+                host->pgeWindow->olc_OnWindowClose();
+                host->StopSystem();
+            } break;
             default: break;
         }
-    }
-
-    int32_t Host_Android::OnInputEvent(AndroidApp *app, AInputEvent *event)
-    {
-        auto host = reinterpret_cast<olc::host::Host_Android*>(app->userData);
-        if (!host->pgeWindow) return 0;
-
-        auto type = AInputEvent_getType(event);
-        
-        if (type == AINPUT_EVENT_TYPE_MOTION) {
-            auto actionRaw = AMotionEvent_getAction(event);
-            auto actionMasked = actionRaw & AMOTION_EVENT_ACTION_MASK;
-            auto pointerIndex = (actionRaw & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
-            auto pointerCount = AMotionEvent_getPointerCount(event);
-
-            for (size_t pi = 0; pi < pointerCount; pi++) {
-                auto toolType = AMotionEvent_getToolType(event, pi);
-                switch (toolType) {
-                    case AMOTION_EVENT_TOOL_TYPE_MOUSE: handleMouse(pi, actionMasked, event); break;
-                    case AMOTION_EVENT_TOOL_TYPE_ERASER:
-                    case AMOTION_EVENT_TOOL_TYPE_STYLUS: handleStylus(pi, actionMasked, event); break;
-                    case AMOTION_EVENT_TOOL_TYPE_FINGER: handleFinger(pi, actionMasked, event); break;
-                    default: break;
-                }
-            }
-
-            return 1;
-        }
-        else if (type == AINPUT_EVENT_TYPE_KEY)
-        {
-            int32_t keyCode = AKeyEvent_getKeyCode(event);
-            int32_t action = AKeyEvent_getAction(event);
-            int32_t meta = AKeyEvent_getMetaState(event);
-
-            auto entry = ((keyCode > 0) && keyCode < ANDROID_KEY_MAX) ? AndroidKeyMap[keyCode] : KeyEntry{Key::NONE, false};
-
-            shiftOn =
-                (meta & AMETA_SHIFT_ON) != 0 ||
-                (meta & AMETA_SHIFT_LEFT_ON) != 0 ||
-                (meta & AMETA_SHIFT_RIGHT_ON) != 0 ||
-                (meta & AMETA_CAPS_LOCK_ON) != 0 ||
-                entry.shiftOn;
-
-            if (entry.key != Key::NONE)
-            {
-                pgeWindow->olc_OnKeyPress(Key::SHIFT, shiftOn);
-                if (action == AKEY_EVENT_ACTION_DOWN)
-                {
-                    pgeWindow->olc_OnKeyPress(entry.key, true);
-                }
-                else if (action == AKEY_EVENT_ACTION_UP)
-                {
-                    pgeWindow->olc_OnKeyPress(entry.key, false);
-                }
-            }
-
-            if (keyCode == AKEYCODE_POWER)
-            {
-                // Behaviour: CMD_PAUSE -> CMD_SAVE_STATE -> CMD_STOP -> CMD_CONFIG_CHANGED -> CMD_LOST_FOCUS
-                // Resuming Behaviour: CMD_START -> CMD_RESUME -> CMD_CONFIG_CHANGED -> CMD_CONFIG_CHANGED -> CMD_GAINED_FOCUS
-                return 0;
-            }
-            else if ((keyCode == AKEYCODE_BACK) || (keyCode == AKEYCODE_MENU))
-            {
-                return 1;
-            }
-            else if ((keyCode == AKEYCODE_VOLUME_UP) || (keyCode == AKEYCODE_VOLUME_DOWN))
-            {
-                return 0;
-            }
-
-            return 0;
-        }
-
-        return 0;
     }
 
     bool Host_Android::AddWindowFrame(olc::Window *pWindow, const vi2d &vWindowPos,
@@ -15248,8 +15332,9 @@ namespace olc::host
 
     olc::KeyboardLayout Host_Android::GetKeyboardLayout() const
     {
-        JNIObject activity(androidApp->activity->clazz);
-        JNIEnv* env = JNI::GetEnv();
+        JNIScope jniScope;
+
+        JNIObject activity(androidApp->activity->javaGameActivity);
 
         auto param = JNIString("input_method");
         JNIObject imm = activity.Call<JNIObject>(
@@ -15278,9 +15363,10 @@ namespace olc::host
             }
         }
 
-        JNI::Detach();
-
-        auto countryCodePos = result.substr(result.find('_') + 1);
+        auto underscorePos = result.find('_');
+        std::string countryCodePos = (underscorePos != std::string::npos)
+                                     ? result.substr(underscorePos + 1)
+                                     : result;
         if (countryCodePos.find("US") != std::string::npos)
         {
             return olc::KeyboardLayout::QWERTY_US;
@@ -15308,64 +15394,18 @@ namespace olc::host
 
     void Host_Android::ShowKeyboard(bool bShow)
     {
-        JNIObject activity(androidApp->activity->clazz);
-
-        auto param = JNIString("input_method");
-        auto imm = activity.Call<JNIObject>(
-            "getSystemService",
-            "(Ljava/lang/String;)Ljava/lang/Object;",
-            *param
-        );
-        if (!imm) return;
-
-        auto window = activity.Call<JNIObject>(
-            "getWindow",
-            "()Landroid/view/Window;"
-        );
-        if (!window) return;
-
-        auto decor = window.Call<JNIObject>(
-            "getDecorView",
-            "()Landroid/view/View;"
-        );
-        if (!decor) return;
-
         if (bShow)
-        {
-            decor.Call<jboolean>(
-                "requestFocus",
-                "()Z"
-            );
-            imm.Call<jboolean>(
-                "showSoftInput",
-                "(Landroid/view/View;I)Z",
-                *decor,
-                0
-            );
-        }
+            GameActivity_showSoftInput(androidApp->activity, 0);
         else
-        {
-            auto token = decor.Call<JNIObject>(
-                "getWindowToken",
-                "()Landroid/os/IBinder;"
-            );
-            if (!token) return;
-            imm.Call<jboolean>(
-                "hideSoftInputFromWindow",
-                "(Landroid/os/IBinder;I)Z",
-                *token,
-                0
-            );
-        }
-
-        JNI::Detach();
+            GameActivity_hideSoftInput(androidApp->activity, 0);
     }
 
     Host_Android::Host_Android()
     {
         androidApp->onAppCmd = Android_onAppCmd;
-        androidApp->onInputEvent = Android_onInputEvent;
         androidApp->userData = this;
+        android_app_set_motion_event_filter(androidApp, nullptr);
+        android_app_set_key_event_filter(androidApp, Android_keyEventFilter);
     }
 
     void JNI::Init(AndroidApp *app)
@@ -15390,6 +15430,7 @@ namespace olc::host
 
     JNIObject::JNIObject(jobject obj)
     {
+        if (!obj) return;
         this->obj = JNI::GetEnv()->NewGlobalRef(obj);
     }
 
@@ -15456,35 +15497,100 @@ namespace olc::host
         return content;
     }
 
-    void Host_Android::handleMouse(size_t id, int32_t action, AInputEvent *event)
+    olc::vi2d Host_Android::GetDisplaySize()
     {
-        auto fnGetButton = [&event]() {
-            int32_t buttons = AMotionEvent_getButtonState(event);
-            if (buttons & AMOTION_EVENT_BUTTON_PRIMARY) return 0;
-            if (buttons & AMOTION_EVENT_BUTTON_SECONDARY) return 1;
-            if (buttons & AMOTION_EVENT_BUTTON_TERTIARY) return 2;
-            if (buttons & AMOTION_EVENT_BUTTON_BACK) return 3;
-            if (buttons & AMOTION_EVENT_BUTTON_FORWARD) return 4;
+        if (!androidApp) return { 0, 0 };
+
+        if (androidApp->window)
+        {
+            return {
+                ANativeWindow_getWidth(androidApp->window),
+                ANativeWindow_getHeight(androidApp->window)
+            };
+        }
+
+        if (!androidApp->activity || !androidApp->activity->javaGameActivity)
+            return { 0, 0 };
+
+        JNIScope jniScope;
+        JNIObject activity(androidApp->activity->javaGameActivity);
+        if (!activity) return { 0, 0 };
+
+        JNIObject wm = activity.Call<JNIObject>(
+            "getWindowManager",
+            "()Landroid/view/WindowManager;"
+        );
+        if (!wm) return { 0, 0 };
+
+        JNIObject metrics = wm.Call<JNIObject>(
+            "getCurrentWindowMetrics",
+            "()Landroid/view/WindowMetrics;"
+        );
+        if (!metrics) return { 0, 0 };
+
+        JNIObject bounds = metrics.Call<JNIObject>(
+            "getBounds",
+            "()Landroid/graphics/Rect;"
+        );
+        if (!bounds) return { 0, 0 };
+
+        const jint w = bounds.Call<jint>("width", "()I");
+        const jint h = bounds.Call<jint>("height", "()I");
+        return { w, h };
+    }
+
+    olc::vi2d Host_Android::GetScreenSize(const olc::vi2d& vPixelSize)
+    {
+        const olc::vi2d vDisplaySize = GetDisplaySize();
+        if (vDisplaySize.x <= 0 || vDisplaySize.y <= 0)
+            return { 256, 240 };
+
+        const olc::vi2d vPS = vPixelSize.max({ 1, 1 });
+        return (vDisplaySize / vPS).max({ 1, 1 });
+    }
+
+    void Host_Android::handleMouse(size_t pointerIndex, int32_t actionMasked, const GameActivityMotionEvent* event)
+    {
+        const GameActivityPointerAxes& ptr = event->pointers[pointerIndex];
+
+        auto fnMapButton = [](int32_t mask) -> int32_t {
+            if (mask & AMOTION_EVENT_BUTTON_PRIMARY) return 0;
+            if (mask & AMOTION_EVENT_BUTTON_SECONDARY) return 1;
+            if (mask & AMOTION_EVENT_BUTTON_TERTIARY) return 2;
+            if (mask & AMOTION_EVENT_BUTTON_BACK) return 3;
+            if (mask & AMOTION_EVENT_BUTTON_FORWARD) return 4;
             return -1;
         };
 
         pgeWindow->olc_OnMouseMove({
-            static_cast<int32_t>(AMotionEvent_getX(event, id)),
-            static_cast<int32_t>(AMotionEvent_getY(event, id)),
+            static_cast<int32_t>(GameActivityPointerAxes_getX(&ptr)),
+            static_cast<int32_t>(GameActivityPointerAxes_getY(&ptr)),
         });
 
-        switch (action) {
+        switch (actionMasked) {
             case AMOTION_EVENT_ACTION_DOWN:
             case AMOTION_EVENT_ACTION_POINTER_DOWN:
-                pgeWindow->olc_OnMouseButton(fnGetButton(), true);
+            case AMOTION_EVENT_ACTION_BUTTON_PRESS:
+                {
+                    int32_t btn = fnMapButton(event->actionButton ? event->actionButton : event->buttonState);
+                    if (btn >= 0) {
+                        pgeWindow->olc_OnMouseButton(static_cast<uint8_t>(btn), true);
+                    }
+                }
                 break;
             case AMOTION_EVENT_ACTION_UP:
             case AMOTION_EVENT_ACTION_POINTER_UP:
-                pgeWindow->olc_OnMouseButton(fnGetButton(), false);
-                break;
-            case AMOTION_EVENT_AXIS_WHEEL:
+            case AMOTION_EVENT_ACTION_BUTTON_RELEASE:
                 {
-                    float vScroll = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_VSCROLL, id);
+                    int32_t btn = fnMapButton(event->actionButton ? event->actionButton : event->buttonState);
+                    if (btn >= 0) {
+                        pgeWindow->olc_OnMouseButton(static_cast<uint8_t>(btn), false);
+                    }
+                }
+                break;
+            case AMOTION_EVENT_ACTION_SCROLL:
+                {
+                    float vScroll = GameActivityPointerAxes_getAxisValue(&ptr, AMOTION_EVENT_AXIS_VSCROLL);
                     if (vScroll != 0.0f) {
                         pgeWindow->olc_OnMouseWheel(static_cast<int32_t>(vScroll * 120.0f));
                     }
@@ -15495,28 +15601,31 @@ namespace olc::host
         }
     }
 
-    void Host_Android::handleStylus(size_t id, int32_t action, AInputEvent *event)
+    void Host_Android::handleStylus(size_t pointerIndex, int32_t actionMasked, const GameActivityMotionEvent* event)
     {
-        float pressure = AMotionEvent_getPressure(event, id);
+        const GameActivityPointerAxes& ptr = event->pointers[pointerIndex];
+        const uint32_t touchId = static_cast<uint32_t>(ptr.id);
+
+        float pressure = GameActivityPointerAxes_getPressure(&ptr);
         pressure = std::clamp(pressure, 0.0f, 1.0f); // It can exceed 1.0f on some devices
         
-        float ellipseX = AMotionEvent_getToolMajor(event, id);
-        float ellipseY = AMotionEvent_getToolMinor(event, id);
+        float ellipseX = GameActivityPointerAxes_getToolMajor(&ptr);
+        float ellipseY = GameActivityPointerAxes_getToolMinor(&ptr);
 
         // radians, 0 = vertical, positive = clockwise tilt in the plane of the screen
-        float orientation = AMotionEvent_getOrientation(event, id);
+        float orientation = GameActivityPointerAxes_getOrientation(&ptr);
 
         // angle of the stylus away from perpendicular to the screen, radians, 0 = straight up
-        float axisTilt = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_TILT, id);
+        float axisTilt = GameActivityPointerAxes_getAxisValue(&ptr, AMOTION_EVENT_AXIS_TILT);
 
-        switch (action) {
+        switch (actionMasked) {
             case AMOTION_EVENT_ACTION_DOWN:
             case AMOTION_EVENT_ACTION_POINTER_DOWN:
                 pgeWindow->olc_OnTouch(
-                    id,
+                    touchId,
                     {
-                        AMotionEvent_getX(event, id),
-                        AMotionEvent_getY(event, id)
+                        GameActivityPointerAxes_getX(&ptr),
+                        GameActivityPointerAxes_getY(&ptr)
                     },
                     true,
                     false,
@@ -15531,10 +15640,10 @@ namespace olc::host
             case AMOTION_EVENT_ACTION_UP:
             case AMOTION_EVENT_ACTION_POINTER_UP:
                 pgeWindow->olc_OnTouch(
-                    id,
+                    touchId,
                     {
-                        AMotionEvent_getX(event, id),
-                        AMotionEvent_getY(event, id)
+                        GameActivityPointerAxes_getX(&ptr),
+                        GameActivityPointerAxes_getY(&ptr)
                     },
                     false,
                     true,
@@ -15547,10 +15656,10 @@ namespace olc::host
                 break;
             case AMOTION_EVENT_ACTION_MOVE:
                 pgeWindow->olc_OnTouch(
-                    id,
+                    touchId,
                     {
-                        AMotionEvent_getX(event, id),
-                        AMotionEvent_getY(event, id)
+                        GameActivityPointerAxes_getX(&ptr),
+                        GameActivityPointerAxes_getY(&ptr)
                     },
                     false,
                     false,
@@ -15566,20 +15675,23 @@ namespace olc::host
         }
     }
 
-    void Host_Android::handleFinger(size_t id, int32_t action, AInputEvent *event)
+    void Host_Android::handleFinger(size_t pointerIndex, int32_t actionMasked, const GameActivityMotionEvent* event)
     {
-        float size = AMotionEvent_getSize(event, id);
-        float pressure = AMotionEvent_getPressure(event, id);
+        const GameActivityPointerAxes& ptr = event->pointers[pointerIndex];
+        const uint32_t touchId = static_cast<uint32_t>(ptr.id);
+
+        float size = GameActivityPointerAxes_getSize(&ptr);
+        float pressure = GameActivityPointerAxes_getPressure(&ptr);
         pressure = std::clamp(pressure, 0.0f, 1.0f); // It can exceed 1.0f on some devices
 
-        switch (action) {
+        switch (actionMasked) {
             case AMOTION_EVENT_ACTION_DOWN:
             case AMOTION_EVENT_ACTION_POINTER_DOWN:
                 pgeWindow->olc_OnTouch(
-                    id,
+                    touchId,
                     {
-                        AMotionEvent_getX(event, id),
-                        AMotionEvent_getY(event, id)
+                        GameActivityPointerAxes_getX(&ptr),
+                        GameActivityPointerAxes_getY(&ptr)
                     },
                     true,
                     false,
@@ -15592,10 +15704,10 @@ namespace olc::host
             case AMOTION_EVENT_ACTION_UP:
             case AMOTION_EVENT_ACTION_POINTER_UP:
                 pgeWindow->olc_OnTouch(
-                    id,
+                    touchId,
                     {
-                        AMotionEvent_getX(event, id),
-                        AMotionEvent_getY(event, id)
+                        GameActivityPointerAxes_getX(&ptr),
+                        GameActivityPointerAxes_getY(&ptr)
                     },
                     false,
                     true,
@@ -15606,10 +15718,10 @@ namespace olc::host
                 break;
             case AMOTION_EVENT_ACTION_MOVE:
                 pgeWindow->olc_OnTouch(
-                    id,
+                    touchId,
                     {
-                        AMotionEvent_getX(event, id),
-                        AMotionEvent_getY(event, id)
+                        GameActivityPointerAxes_getX(&ptr),
+                        GameActivityPointerAxes_getY(&ptr)
                     },
                     false,
                     false,
@@ -15654,7 +15766,150 @@ namespace olc::host
     
     bool Host_Android::SetFullScreen(olc::Window *pWindow, const bool bFullScreen)
     {
-        return false;
+        olc_IgnoreUnused(pWindow);
+        if (!androidApp || !androidApp->activity || !androidApp->activity->javaGameActivity)
+            return false;
+
+        JNIScope jniScope;
+        JNIObject activity(androidApp->activity->javaGameActivity);
+        if (!activity) return false;
+
+        activity.Call<void>(
+            "setImmersiveMode",
+            "(Z)V",
+            static_cast<jboolean>(bFullScreen ? JNI_TRUE : JNI_FALSE)
+        );
+        return true;
+    }
+
+    JNIScope::JNIScope()
+    {
+        JavaVM* jvm = JNI::GetJVM();
+        if (!jvm) return;
+
+        jint status = jvm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
+        if (status == JNI_EDETACHED)
+        {
+            if (jvm->AttachCurrentThread(&env, nullptr) == JNI_OK)
+            {
+                attachedByScope = true;
+            }
+        }
+    }
+
+    JNIScope::~JNIScope()
+    {
+        if (attachedByScope)
+        {
+            if (JavaVM* jvm = JNI::GetJVM())
+            {
+                jvm->DetachCurrentThread();
+            }
+        }
+    }
+
+    void Host_Android::ProcessInputEvents()
+    {
+        if (!pgeWindow) return;
+
+        android_input_buffer* inputBuffer = android_app_swap_input_buffers(androidApp);
+        if (!inputBuffer) return;
+
+        for (uint64_t i = 0; i < inputBuffer->motionEventsCount; ++i)
+        {
+            OnMotionEvent(&inputBuffer->motionEvents[i]);
+        }
+        android_app_clear_motion_events(inputBuffer);
+
+        for (uint64_t i = 0; i < inputBuffer->keyEventsCount; ++i)
+        {
+            OnKeyEvent(&inputBuffer->keyEvents[i]);
+        }
+        android_app_clear_key_events(inputBuffer);
+    }
+
+    void Host_Android::OnMotionEvent(const GameActivityMotionEvent* event)
+    {
+        if (!pgeWindow || !event) return;
+
+        const int32_t actionRaw = event->action;
+        const int32_t actionMasked = actionRaw & AMOTION_EVENT_ACTION_MASK;
+
+        const size_t pointerIndex = static_cast<size_t>(
+            (actionRaw & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT
+        );
+        const size_t pointerCount = event->pointerCount;
+
+        auto fnDispatchPointer = [&](size_t pidx) {
+            const auto& ptr = event->pointers[pidx];
+            switch (ptr.toolType)
+            {
+                case AMOTION_EVENT_TOOL_TYPE_MOUSE: handleMouse(pidx, actionMasked, event); break;
+                case AMOTION_EVENT_TOOL_TYPE_ERASER:
+                case AMOTION_EVENT_TOOL_TYPE_STYLUS: handleStylus(pidx, actionMasked, event); break;
+                case AMOTION_EVENT_TOOL_TYPE_FINGER: handleFinger(pidx, actionMasked, event); break;
+                default: break;
+            }
+        };
+
+        switch (actionMasked)
+        {
+            case AMOTION_EVENT_ACTION_DOWN:
+            case AMOTION_EVENT_ACTION_UP:
+            case AMOTION_EVENT_ACTION_POINTER_DOWN:
+            case AMOTION_EVENT_ACTION_POINTER_UP:
+            case AMOTION_EVENT_ACTION_BUTTON_PRESS:
+            case AMOTION_EVENT_ACTION_BUTTON_RELEASE:
+            case AMOTION_EVENT_ACTION_SCROLL:
+                if (pointerIndex < pointerCount) {
+                    fnDispatchPointer(pointerIndex);
+                }
+                break;
+
+            case AMOTION_EVENT_ACTION_MOVE:
+            case AMOTION_EVENT_ACTION_HOVER_MOVE:
+            case AMOTION_EVENT_ACTION_CANCEL:
+                for (size_t pidx = 0; pidx < pointerCount; ++pidx) {
+                    fnDispatchPointer(pidx);
+                }
+                break;
+
+            default:
+                break;
+        }
+    }
+
+    void Host_Android::OnKeyEvent(const GameActivityKeyEvent* event)
+    {
+        if (!pgeWindow || !event) return;
+
+        const int32_t keyCode = event->keyCode;
+        const int32_t action = event->action;
+        const int32_t meta = event->metaState;
+
+        auto entry = (keyCode > 0 && static_cast<size_t>(keyCode) < ANDROID_KEY_MAX)
+            ? AndroidKeyMap[keyCode]
+            : KeyEntry{Key::NONE, false};
+
+        shiftOn =
+            (meta & AMETA_SHIFT_ON) != 0 ||
+            (meta & AMETA_SHIFT_LEFT_ON) != 0 ||
+            (meta & AMETA_SHIFT_RIGHT_ON) != 0 ||
+            (meta & AMETA_CAPS_LOCK_ON) != 0 ||
+            entry.shiftOn;
+
+        if (entry.key != Key::NONE)
+        {
+            pgeWindow->olc_OnKeyPress(Key::SHIFT, shiftOn);
+            if (action == AKEY_EVENT_ACTION_DOWN)
+            {
+                pgeWindow->olc_OnKeyPress(entry.key, true);
+            }
+            else if (action == AKEY_EVENT_ACTION_UP)
+            {
+                pgeWindow->olc_OnKeyPress(entry.key, false);
+            }
+        }
     }
 }
 
@@ -15668,13 +15923,13 @@ void android_main(struct android_app* app)
 
     (void)main(1, argv);
 
-    ANativeActivity_finish(app->activity);
+    GameActivity_finish(app->activity);
 
     while (!app->destroyRequested) {
         int events;
         struct android_poll_source* source;
 
-        if (ALooper_pollOnce(0, nullptr, &events, (void**)&source) > ALOOPER_POLL_TIMEOUT) {
+        if (ALooper_pollOnce(-1, nullptr, &events, (void**)&source) >= 0) {
             if (source) {
                 source->process(app, source);
             }
@@ -17331,10 +17586,19 @@ void main()
 		X11::glXDestroyContext(display, glRenderContext);
 #endif
 #if OLC_HOST == OLC_HOST_EMSCRIPTEN || OLC_HOST == OLC_HOST_LINUX_WAYLAND || OLC_HOST == OLC_HOST_ANDROID
-		eglMakeCurrent(glRenderContext.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-		eglDestroyContext(glRenderContext.display, glRenderContext.context);
-		eglDestroySurface(glRenderContext.display, glRenderContext.surface);
-		eglTerminate(glRenderContext.display);
+		// guard these so destroying while backgrounded doesn't pass EGL_NO_SURFACE
+		if (glRenderContext.display != EGL_NO_DISPLAY)
+		{
+			eglMakeCurrent(glRenderContext.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+
+			if (glRenderContext.context != EGL_NO_CONTEXT)
+				eglDestroyContext(glRenderContext.display, glRenderContext.context);
+
+			if (glRenderContext.surface != EGL_NO_SURFACE)
+				eglDestroySurface(glRenderContext.display, glRenderContext.surface);
+			
+			eglTerminate(glRenderContext.display);
+		}
 		glRenderContext.display = EGL_NO_DISPLAY;
 		glRenderContext.surface = EGL_NO_SURFACE;
 		glRenderContext.context = EGL_NO_CONTEXT;
@@ -17371,12 +17635,47 @@ void main()
 			return false;
 		}
 #endif
-#if OLC_HOST == OLC_HOST_EMSCRIPTEN || OLC_HOST == OLC_HOST_LINUX_WAYLAND || OLC_HOST == OLC_HOST_ANDROID
+#if OLC_HOST == OLC_HOST_EMSCRIPTEN || OLC_HOST == OLC_HOST_LINUX_WAYLAND
 	if(!eglMakeCurrent(glRenderContext.display, glRenderContext.surface, glRenderContext.surface, glRenderContext.context))
 	{
 		lastError = RendererError::FailedToSwitchRenderContext;
 		return false;
 	}
+#elif OLC_HOST == OLC_HOST_ANDROID
+	if (os_win_id.empty() || os_win_id[0] == nullptr)
+	{
+		eglMakeCurrent(glRenderContext.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (glRenderContext.surface != EGL_NO_SURFACE)
+        {
+            eglDestroySurface(glRenderContext.display, glRenderContext.surface);
+            glRenderContext.surface = EGL_NO_SURFACE;
+        }
+        return true;
+	}
+
+	bool bRecreatedSurface = false;
+	if (glRenderContext.surface == EGL_NO_SURFACE)
+    {
+        EGLNativeWindowType window_handle = reinterpret_cast<ANativeWindow*>(os_win_id[0]);
+        glRenderContext.surface = eglCreateWindowSurface(glRenderContext.display, glRenderContext.config, window_handle, nullptr);
+        if (glRenderContext.surface == EGL_NO_SURFACE)
+        {
+            lastError = RendererError::FailedToCreateRenderContext;
+            return false;
+        }
+        bRecreatedSurface = true;
+    }
+
+    if (!eglMakeCurrent(glRenderContext.display, glRenderContext.surface, glRenderContext.surface, glRenderContext.context))
+    {
+        lastError = RendererError::FailedToSwitchRenderContext;
+        return false;
+    }
+
+    if (bRecreatedSurface)
+    {
+        eglSwapInterval(glRenderContext.display, config.VerticalSync ? 1 : 0);
+    }
 #endif
 		return true;
 	}
