@@ -6719,6 +6719,8 @@ namespace olc::host
         // TODO: helpers to get screen size (temporary)
         static olc::vi2d GetDisplaySize();
         static olc::vi2d GetScreenSize(const olc::vi2d& vPixelSize);
+        static olc::vi4d GetSafeAreaPixels();
+        static olc::vi4d GetSafeArea();
 
         static AndroidApp* androidApp;
     protected:
@@ -15406,6 +15408,14 @@ namespace olc::host
         androidApp->userData = this;
         android_app_set_motion_event_filter(androidApp, nullptr);
         android_app_set_key_event_filter(androidApp, Android_keyEventFilter);
+
+        GameActivityPointerAxes_enableAxis(AMOTION_EVENT_AXIS_PRESSURE);
+        GameActivityPointerAxes_enableAxis(AMOTION_EVENT_AXIS_SIZE);
+        GameActivityPointerAxes_enableAxis(AMOTION_EVENT_AXIS_TOOL_MAJOR);
+        GameActivityPointerAxes_enableAxis(AMOTION_EVENT_AXIS_TOOL_MINOR);
+        GameActivityPointerAxes_enableAxis(AMOTION_EVENT_AXIS_ORIENTATION);
+        GameActivityPointerAxes_enableAxis(AMOTION_EVENT_AXIS_TILT);
+        GameActivityPointerAxes_enableAxis(AMOTION_EVENT_AXIS_VSCROLL);
     }
 
     void JNI::Init(AndroidApp *app)
@@ -15547,6 +15557,75 @@ namespace olc::host
 
         const olc::vi2d vPS = vPixelSize.max({ 1, 1 });
         return (vDisplaySize / vPS).max({ 1, 1 });
+    }
+
+    olc::vi4d Host_Android::GetSafeAreaPixels()
+    {
+        const olc::vi2d vDisplay = GetDisplaySize();
+        if (vDisplay.x <= 0 || vDisplay.y <= 0)
+            return { 0, 0, 0, 0 };
+
+        if (!androidApp || !androidApp->activity)
+            return { 0, 0, vDisplay.x, vDisplay.y };
+
+        ARect cutout{ 0, 0, 0, 0 };
+        ARect sysBars{ 0, 0, 0, 0 };
+        ARect waterfall{ 0, 0, 0, 0 };
+
+        GameActivity_getWindowInsets(androidApp->activity, GAMECOMMON_INSETS_TYPE_DISPLAY_CUTOUT, &cutout);
+        GameActivity_getWindowInsets(androidApp->activity, GAMECOMMON_INSETS_TYPE_SYSTEM_BARS, &sysBars);
+        GameActivity_getWindowInsets(androidApp->activity, GAMECOMMON_INSETS_TYPE_WATERFALL, &waterfall);
+
+        const int32_t left   = std::max({ 0, cutout.left,   sysBars.left,   waterfall.left   });
+        const int32_t top    = std::max({ 0, cutout.top,    sysBars.top,    waterfall.top    });
+        const int32_t right  = std::max({ 0, cutout.right,  sysBars.right,  waterfall.right  });
+        const int32_t bottom = std::max({ 0, cutout.bottom, sysBars.bottom, waterfall.bottom });
+
+        const int32_t safeW = std::max(0, vDisplay.x - left - right);
+        const int32_t safeH = std::max(0, vDisplay.y - top - bottom);
+
+        return { left, top, safeW, safeH };
+    }
+
+    olc::vi4d Host_Android::GetSafeArea()
+    {
+        const olc::vi4d phys = GetSafeAreaPixels();
+        auto* host = androidApp ? reinterpret_cast<Host_Android*>(androidApp->userData) : nullptr;
+        if (!host || !host->pPrimaryPGE)
+            return phys;
+
+        const olc::vi2d vScreen = host->pPrimaryPGE->ScreenSize();
+        const olc::vi2d vWin = GetDisplaySize();
+        if (vScreen.x <= 0 || vScreen.y <= 0 || vWin.x <= 0 || vWin.y <= 0)
+            return { 0, 0, vScreen.x, vScreen.y };
+
+        olc::vi2d vViewPos = { 0, 0 };
+        olc::vi2d vViewSize = vWin;
+        if (host->pPrimaryPGE->config.bRetainAspectRatio)
+        {
+            const float fAspect = float(vScreen.x) / float(vScreen.y);
+            vViewSize.x = vWin.x;
+            vViewSize.y = static_cast<int32_t>(float(vViewSize.x) / fAspect);
+            if (vViewSize.y > vWin.y)
+            {
+                vViewSize.y = vWin.y;
+                vViewSize.x = static_cast<int32_t>(float(vViewSize.y) * fAspect);
+            }
+            vViewPos = (vWin - vViewSize) / 2;
+        }
+
+        if (vViewSize.x <= 0 || vViewSize.y <= 0)
+            return { 0, 0, vScreen.x, vScreen.y };
+
+        const float scaleX = float(vScreen.x) / float(vViewSize.x);
+        const float scaleY = float(vScreen.y) / float(vViewSize.y);
+
+        const int32_t pgeLeft   = std::clamp(static_cast<int32_t>(std::ceil((phys.x - vViewPos.x) * scaleX)), 0, vScreen.x);
+        const int32_t pgeTop    = std::clamp(static_cast<int32_t>(std::ceil((phys.y - vViewPos.y) * scaleY)), 0, vScreen.y);
+        const int32_t pgeRight  = std::clamp(static_cast<int32_t>(std::floor((phys.x + phys.z - vViewPos.x) * scaleX)), pgeLeft, vScreen.x);
+        const int32_t pgeBottom = std::clamp(static_cast<int32_t>(std::floor((phys.y + phys.w - vViewPos.y) * scaleY)), pgeTop, vScreen.y);
+
+        return { pgeLeft, pgeTop, pgeRight - pgeLeft, pgeBottom - pgeTop };
     }
 
     void Host_Android::handleMouse(size_t pointerIndex, int32_t actionMasked, const GameActivityMotionEvent* event)

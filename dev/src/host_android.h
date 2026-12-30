@@ -3,6 +3,7 @@
 
 //! START CUSTOMHEADER
 #include "host_iface.h"
+#include "vector4d.h"
 //! END CUSTOMHEADER
 
 //! START STDHEADER GLOBAL
@@ -82,6 +83,8 @@ namespace olc::host
         // TODO: helpers to get screen size (temporary)
         static olc::vi2d GetDisplaySize();
         static olc::vi2d GetScreenSize(const olc::vi2d& vPixelSize);
+        static olc::vi4d GetSafeAreaPixels();
+        static olc::vi4d GetSafeArea();
 
         static AndroidApp* androidApp;
     protected:
