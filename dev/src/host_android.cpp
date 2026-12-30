@@ -558,6 +558,58 @@ namespace olc::host
         return content;
     }
 
+    olc::vi2d Host_Android::GetDisplaySize()
+    {
+        if (!androidApp) return { 0, 0 };
+
+        if (androidApp->window)
+        {
+            return {
+                ANativeWindow_getWidth(androidApp->window),
+                ANativeWindow_getHeight(androidApp->window)
+            };
+        }
+
+        if (!androidApp->activity || !androidApp->activity->javaGameActivity)
+            return { 0, 0 };
+
+        JNIScope jniScope;
+        JNIObject activity(androidApp->activity->javaGameActivity);
+        if (!activity) return { 0, 0 };
+
+        JNIObject wm = activity.Call<JNIObject>(
+            "getWindowManager",
+            "()Landroid/view/WindowManager;"
+        );
+        if (!wm) return { 0, 0 };
+
+        JNIObject metrics = wm.Call<JNIObject>(
+            "getCurrentWindowMetrics",
+            "()Landroid/view/WindowMetrics;"
+        );
+        if (!metrics) return { 0, 0 };
+
+        JNIObject bounds = metrics.Call<JNIObject>(
+            "getBounds",
+            "()Landroid/graphics/Rect;"
+        );
+        if (!bounds) return { 0, 0 };
+
+        const jint w = bounds.Call<jint>("width", "()I");
+        const jint h = bounds.Call<jint>("height", "()I");
+        return { w, h };
+    }
+
+    olc::vi2d Host_Android::GetScreenSize(const olc::vi2d& vPixelSize)
+    {
+        const olc::vi2d vDisplaySize = GetDisplaySize();
+        if (vDisplaySize.x <= 0 || vDisplaySize.y <= 0)
+            return { 256, 240 };
+
+        const olc::vi2d vPS = vPixelSize.max({ 1, 1 });
+        return (vDisplaySize / vPS).max({ 1, 1 });
+    }
+
     void Host_Android::handleMouse(size_t pointerIndex, int32_t actionMasked, const GameActivityMotionEvent* event)
     {
         const GameActivityPointerAxes& ptr = event->pointers[pointerIndex];

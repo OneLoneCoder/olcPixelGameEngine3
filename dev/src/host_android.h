@@ -79,6 +79,10 @@ namespace olc::host
         std::vector<uint8_t> OpenFile(const std::string& sFileName);
         std::string OpenTextFile(const std::string& sFileName);
 
+        // TODO: helpers to get screen size (temporary)
+        static olc::vi2d GetDisplaySize();
+        static olc::vi2d GetScreenSize(const olc::vi2d& vPixelSize);
+
         static AndroidApp* androidApp;
     protected:
         olc::Window* pgeWindow = nullptr;
