@@ -569,10 +569,19 @@ void main()
 		X11::glXDestroyContext(display, glRenderContext);
 #endif
 #if OLC_HOST == OLC_HOST_EMSCRIPTEN || OLC_HOST == OLC_HOST_LINUX_WAYLAND || OLC_HOST == OLC_HOST_ANDROID
-		eglMakeCurrent(glRenderContext.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-		eglDestroyContext(glRenderContext.display, glRenderContext.context);
-		eglDestroySurface(glRenderContext.display, glRenderContext.surface);
-		eglTerminate(glRenderContext.display);
+		// guard these so destroying while backgrounded doesn't pass EGL_NO_SURFACE
+		if (glRenderContext.display != EGL_NO_DISPLAY)
+		{
+			eglMakeCurrent(glRenderContext.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+
+			if (glRenderContext.context != EGL_NO_CONTEXT)
+				eglDestroyContext(glRenderContext.display, glRenderContext.context);
+
+			if (glRenderContext.surface != EGL_NO_SURFACE)
+				eglDestroySurface(glRenderContext.display, glRenderContext.surface);
+			
+			eglTerminate(glRenderContext.display);
+		}
 		glRenderContext.display = EGL_NO_DISPLAY;
 		glRenderContext.surface = EGL_NO_SURFACE;
 		glRenderContext.context = EGL_NO_CONTEXT;
@@ -609,12 +618,47 @@ void main()
 			return false;
 		}
 #endif
-#if OLC_HOST == OLC_HOST_EMSCRIPTEN || OLC_HOST == OLC_HOST_LINUX_WAYLAND || OLC_HOST == OLC_HOST_ANDROID
+#if OLC_HOST == OLC_HOST_EMSCRIPTEN || OLC_HOST == OLC_HOST_LINUX_WAYLAND
 	if(!eglMakeCurrent(glRenderContext.display, glRenderContext.surface, glRenderContext.surface, glRenderContext.context))
 	{
 		lastError = RendererError::FailedToSwitchRenderContext;
 		return false;
 	}
+#elif OLC_HOST == OLC_HOST_ANDROID
+	if (os_win_id.empty() || os_win_id[0] == nullptr)
+	{
+		eglMakeCurrent(glRenderContext.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (glRenderContext.surface != EGL_NO_SURFACE)
+        {
+            eglDestroySurface(glRenderContext.display, glRenderContext.surface);
+            glRenderContext.surface = EGL_NO_SURFACE;
+        }
+        return true;
+	}
+
+	bool bRecreatedSurface = false;
+	if (glRenderContext.surface == EGL_NO_SURFACE)
+    {
+        EGLNativeWindowType window_handle = reinterpret_cast<ANativeWindow*>(os_win_id[0]);
+        glRenderContext.surface = eglCreateWindowSurface(glRenderContext.display, glRenderContext.config, window_handle, nullptr);
+        if (glRenderContext.surface == EGL_NO_SURFACE)
+        {
+            lastError = RendererError::FailedToCreateRenderContext;
+            return false;
+        }
+        bRecreatedSurface = true;
+    }
+
+    if (!eglMakeCurrent(glRenderContext.display, glRenderContext.surface, glRenderContext.surface, glRenderContext.context))
+    {
+        lastError = RendererError::FailedToSwitchRenderContext;
+        return false;
+    }
+
+    if (bRecreatedSurface)
+    {
+        eglSwapInterval(glRenderContext.display, config.VerticalSync ? 1 : 0);
+    }
 #endif
 		return true;
 	}

@@ -3,6 +3,7 @@
 //! START IMPLEMENTATION
 #include <android/input.h>
 #include <android/asset_manager.h>
+#include <android/native_window.h>
 #include <game-activity/GameActivityEvents.h>
 #include <game-activity/native_app_glue/android_native_app_glue.h>
 
@@ -201,7 +202,7 @@ namespace olc::host
             true
         );
 
-        systemActive = false;
+        StopSystem();
         if (threadSys.joinable())
         {
             threadSys.join();
@@ -212,7 +213,11 @@ namespace olc::host
 
     bool Host_Android::StopSystem()
     {
-        systemActive = false;
+        {
+            std::lock_guard<std::mutex> lock(lifecycleMutex);
+            systemActive = false;
+        }
+        lifecycleCV.notify_all();
         if (androidApp && androidApp->looper)
         {
             ALooper_wake(androidApp->looper);
@@ -227,6 +232,48 @@ namespace olc::host
 
     bool Host_Android::OnSystemTick()
     {
+        {
+            std::unique_lock<std::mutex> lock(lifecycleMutex);
+            if (!hasWindow)
+            {
+                if (!surfaceReleased)
+                {
+                    if (pPrimaryPGE && pPrimaryPGE->gpu)
+                    {
+                        lock.unlock();
+                        pPrimaryPGE->gpu->RetargetDevice({nullptr});
+                        lock.lock();
+                    }
+                    surfaceReleased = true;
+                    lifecycleCV.notify_all();
+                }
+
+                lifecycleCV.wait(lock, [this]() {
+                    return hasWindow || !systemActive.load();
+                });
+
+                if (!systemActive.load()) return false;
+            }
+
+            if (surfaceRecreatePending)
+            {
+                ANativeWindow* window = androidApp ? androidApp->window : nullptr;
+                surfaceRecreatePending = false;
+                surfaceReleased = false;
+                lock.unlock();
+
+                if (!window || !pPrimaryPGE || !pPrimaryPGE->gpu ||
+                    !pPrimaryPGE->gpu->RetargetDevice({ reinterpret_cast<void*>(window) }))
+                {
+                    LOGE("Failed to recreate EGL surface on resume");
+                    return false;
+                }
+
+                // Prevent a large fElapsedTime spike after returning from background
+                pPrimaryPGE->timeFrame2 = std::chrono::steady_clock::now();
+            }
+        }
+
         ProcessInputEvents();
         return pPrimaryPGE->OnContextTick();
     }
@@ -271,13 +318,33 @@ namespace olc::host
             case APP_CMD_INIT_WINDOW:
                 if (app->window) {
                     fnUpdateWindowSize();
-                    host->initialized = true;
+                    {
+                        std::lock_guard<std::mutex> lock(host->lifecycleMutex);
+                        host->hasWindow = true;
+                        if (host->initialized.load())
+                        {
+                            host->surfaceRecreatePending = true;
+                        }
+                        host->initialized = true;
+                    }
+                    host->lifecycleCV.notify_all();
                     LOGD("APP_CMD_INIT_WINDOW received with Window");
                 }
                 break;
             case APP_CMD_TERM_WINDOW: {
-                host->pgeWindow->olc_OnWindowClose();
-                host->initialized = false;
+                std::unique_lock<std::mutex> lock(host->lifecycleMutex);
+                host->hasWindow = false;
+                host->surfaceRecreatePending = false;
+                if (host->systemActive.load())
+                {
+                    host->lifecycleCV.wait(lock, [host]() {
+                        return host->surfaceReleased || !host->systemActive.load();
+                    });
+                }
+                else
+                {
+                    host->initialized = false;
+                }
                 LOGD("APP_CMD_TERM_WINDOW received");
             } break;
             case APP_CMD_GAINED_FOCUS: {
@@ -287,6 +354,11 @@ namespace olc::host
             case APP_CMD_LOST_FOCUS: {
                 LOGD("APP_CMD_LOST_FOCUS received");
                 host->pgeWindow->olc_OnFocus(false);
+            } break;
+            case APP_CMD_DESTROY: {
+                LOGD("APP_CMD_DESTROY received");
+                host->pgeWindow->olc_OnWindowClose();
+                host->StopSystem();
             } break;
             default: break;
         }

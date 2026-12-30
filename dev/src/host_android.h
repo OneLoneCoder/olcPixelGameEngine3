@@ -9,6 +9,8 @@
 #include <atomic>
 #include <string>
 #include <functional>
+#include <mutex>
+#include <condition_variable>
 //! END STDHEADER
 
 //! START DECLARATION
@@ -81,6 +83,13 @@ namespace olc::host
     protected:
         olc::Window* pgeWindow = nullptr;
         std::atomic<bool> initialized{false}, systemActive{false};
+
+        std::mutex lifecycleMutex;
+        std::condition_variable lifecycleCV;
+        bool hasWindow = false;
+        bool surfaceReleased = false;
+        bool surfaceRecreatePending = false;
+
         bool shiftOn = false;
 
         void handleMouse(size_t pointerIndex, int32_t actionMasked, const GameActivityMotionEvent* event);
