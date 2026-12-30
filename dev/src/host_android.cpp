@@ -252,18 +252,25 @@ namespace olc::host
         auto host = reinterpret_cast<olc::host::Host_Android*>(app->userData);
         if (!host->pgeWindow) return;
 
+        auto fnUpdateWindowSize = [host, app]() {
+            if (app->window)
+            {
+                const int32_t w = ANativeWindow_getWidth(app->window);
+                const int32_t h = ANativeWindow_getHeight(app->window);
+                host->pgeWindow->olc_OnWindowSize({ w, h });
+                LOGD("Window size updated: %dx%d", w, h);
+            }
+        };
+
         switch (cmd) {
             case APP_CMD_WINDOW_RESIZED:
-                host->pgeWindow->olc_OnWindowSize({
-                  ANativeWindow_getWidth(app->window),
-                  ANativeWindow_getHeight(app->window)
-                });
-                LOGD("APP_CMD_WINDOW_RESIZED: %dx%d",
-                      ANativeWindow_getWidth(app->window),
-                      ANativeWindow_getHeight(app->window));
+            case APP_CMD_CONTENT_RECT_CHANGED:
+            case APP_CMD_WINDOW_INSETS_CHANGED:
+                fnUpdateWindowSize();
                 break;
             case APP_CMD_INIT_WINDOW:
                 if (app->window) {
+                    fnUpdateWindowSize();
                     host->initialized = true;
                     LOGD("APP_CMD_INIT_WINDOW received with Window");
                 }
@@ -696,7 +703,20 @@ namespace olc::host
     
     bool Host_Android::SetFullScreen(olc::Window *pWindow, const bool bFullScreen)
     {
-        return false;
+        olc_IgnoreUnused(pWindow);
+        if (!androidApp || !androidApp->activity || !androidApp->activity->javaGameActivity)
+            return false;
+
+        JNIScope jniScope;
+        JNIObject activity(androidApp->activity->javaGameActivity);
+        if (!activity) return false;
+
+        activity.Call<void>(
+            "setImmersiveMode",
+            "(Z)V",
+            static_cast<jboolean>(bFullScreen ? JNI_TRUE : JNI_FALSE)
+        );
+        return true;
     }
 
     JNIScope::JNIScope()
