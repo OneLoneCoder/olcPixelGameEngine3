@@ -467,6 +467,14 @@ namespace olc::host
         androidApp->userData = this;
         android_app_set_motion_event_filter(androidApp, nullptr);
         android_app_set_key_event_filter(androidApp, Android_keyEventFilter);
+
+        GameActivityPointerAxes_enableAxis(AMOTION_EVENT_AXIS_PRESSURE);
+        GameActivityPointerAxes_enableAxis(AMOTION_EVENT_AXIS_SIZE);
+        GameActivityPointerAxes_enableAxis(AMOTION_EVENT_AXIS_TOOL_MAJOR);
+        GameActivityPointerAxes_enableAxis(AMOTION_EVENT_AXIS_TOOL_MINOR);
+        GameActivityPointerAxes_enableAxis(AMOTION_EVENT_AXIS_ORIENTATION);
+        GameActivityPointerAxes_enableAxis(AMOTION_EVENT_AXIS_TILT);
+        GameActivityPointerAxes_enableAxis(AMOTION_EVENT_AXIS_VSCROLL);
     }
 
     void JNI::Init(AndroidApp *app)
